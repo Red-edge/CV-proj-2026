@@ -37,6 +37,14 @@ double feedback_raw_from_logical(double logical_yaw_deg, const SocketCanYawConfi
 }
 }  // namespace
 
+std::uint32_t socketcan_expected_feedback_id(const SocketCanYawConfig& config) {
+    return config.feedback_can_id.value_or((config.can_id & 0x7fU) << 8U);
+}
+
+bool socketcan_feedback_id_matches(const SocketCanYawConfig& config, std::uint32_t frame_id) {
+    return frame_id == socketcan_expected_feedback_id(config);
+}
+
 SocketCanYawController::SocketCanYawController(SocketCanYawConfig config) : config_(std::move(config)) {
     config_.max_angle_deg = std::abs(config_.max_angle_deg);
     config_.limit_margin_deg = std::clamp(std::abs(config_.limit_margin_deg), 0.0, config_.max_angle_deg);
@@ -227,6 +235,31 @@ YawCommand SocketCanYawController::hold(double dt_seconds, std::string* error) {
     return make_snapshot_locked();
 }
 
+YawCommand SocketCanYawController::update_velocity_axis_deg_s(double velocity_deg_s,
+                                                              bool target_valid,
+                                                              std::int64_t target_frame_id,
+                                                              double target_age_ms,
+                                                              std::string* error) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    YawCommand cmd = make_snapshot_locked();
+    const bool finite = std::isfinite(velocity_deg_s) && std::isfinite(target_age_ms) && target_age_ms >= 0.0;
+    const bool fresh = finite && target_valid && target_age_ms <= config_.outer_max_stale_ms;
+    const double maximum = config_.max_rpm * config_.axis_deg_per_motor_rev / 60.0;
+    const double safe_rate = fresh ? std::clamp(velocity_deg_s, -maximum, maximum) : 0.0;
+    cmd.has_target = fresh;
+    cmd.target_frame_id = target_frame_id;
+    cmd.omega_axis_deg_s = safe_rate;
+    cmd.limited = fresh && safe_rate != velocity_deg_s;
+    cmd.status = !finite ? "invalid-rate" : (fresh ? "direct-rate" : "direct-rate-hold");
+    if (!finite && error) *error = "Non-finite or negative-age direct rate rejected";
+    if (!fresh) {
+        reset_pid();
+        reset_inner_pid();
+    }
+    set_outer_command_locked(cmd, safe_rate * 60.0 / config_.axis_deg_per_motor_rev, fresh);
+    return make_snapshot_locked();
+}
+
 void SocketCanYawController::reset_pid() {
     integral_error_deg_s_ = 0.0;
     previous_error_deg_ = 0.0;
@@ -343,7 +376,7 @@ double SocketCanYawController::limit_rpm_for_angle_locked(double rpm,
         return 0.0;
     }
 
-    const double deg_per_rpm_second = 6.0;
+    const double deg_per_rpm_second = config_.axis_deg_per_motor_rev / 60.0;
     if (safe_rpm > 0.0) {
         const double remaining_deg = hard_limit - current_yaw_deg_;
         const double right_recovery_deg = -hard_limit - current_yaw_deg_;
@@ -521,6 +554,7 @@ void SocketCanYawController::inner_loop() {
             const double outer_age_ms =
                 std::chrono::duration<double, std::milli>(tick_start - last_outer_update_time_).count();
             double desired_rpm = outer_target_valid_ ? outer_desired_rpm_ : 0.0;
+            bool safety_hold = !outer_target_valid_;
             std::string status = outer_target_valid_ ? "inner" : "hold";
             bool limited = last_limited_;
             if (outer_target_valid_ && outer_age_ms > config_.inner_command_timeout_ms) {
@@ -530,6 +564,7 @@ void SocketCanYawController::inner_loop() {
                 reset_inner_pid();
                 status = "inner-command-timeout";
                 limited = true;
+                safety_hold = true;
             }
 
             if (!config_.dry_run && config_.query_feedback) {
@@ -555,6 +590,7 @@ void SocketCanYawController::inner_loop() {
                 reset_inner_pid();
                 status = "no-fresh-feedback";
                 limited = true;
+                safety_hold = true;
             }
 
             double command_rpm = desired_rpm;
@@ -569,7 +605,10 @@ void SocketCanYawController::inner_loop() {
             command_rpm = std::clamp(command_rpm, -config_.max_rpm, config_.max_rpm);
             command_rpm = limit_rpm_for_angle_locked(command_rpm, dt, &limited, &status);
             bool accel_limited = false;
-            command_rpm = apply_accel_limit(command_rpm, dt, &accel_limited);
+            command_rpm = safety_hold ? 0.0 : apply_accel_limit(command_rpm, dt, &accel_limited);
+            // An acceleration ramp must not reintroduce outward motion after a
+            // limit or stale-data guard has requested an immediate zero.
+            command_rpm = limit_rpm_for_angle_locked(command_rpm, dt, &limited, &status);
             last_accel_limited_ = accel_limited;
             last_limited_ = limited || accel_limited;
             last_status_ = config_.dry_run ? (outer_target_valid_ ? "dry-run-inner" : "dry-run-hold") : status;
@@ -646,6 +685,10 @@ std::string SocketCanYawController::name() const {
 }
 
 bool SocketCanYawController::send_speed(double rpm, std::string* error) {
+    if (!std::isfinite(rpm)) {
+        if (error) *error = "Non-finite motor speed rejected";
+        rpm = 0.0;
+    }
     const double safe_rpm = std::clamp(rpm, -config_.max_rpm, config_.max_rpm);
     const double motor_rpm = config_.motor_invert ? -safe_rpm : safe_rpm;
     if (config_.dry_run) {
@@ -681,6 +724,7 @@ bool SocketCanYawController::send_speed(double rpm, std::string* error) {
     }
     return true;
 #else
+    (void)motor_rpm;
     (void)error;
     return false;
 #endif
@@ -800,8 +844,9 @@ bool SocketCanYawController::read_feedback_sample(FeedbackSample& sample, int wa
             break;
         }
         const std::uint32_t frame_id = frame.can_id & CAN_EFF_MASK;
-        const bool status_id_matches = frame_id == config_.can_id || frame_id == 0x100;
-        if (!status_id_matches || frame.can_dlc < 6 || frame.data[0] != 0x27) {
+        const bool status_id_matches = socketcan_feedback_id_matches(config_, frame_id);
+        if ((frame.can_id & (CAN_ERR_FLAG | CAN_RTR_FLAG)) || !status_id_matches ||
+            frame.can_dlc != 8 || frame.data[0] != 0x27) {
             continue;
         }
         const auto pos_raw = static_cast<std::int16_t>(

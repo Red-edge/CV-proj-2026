@@ -1,5 +1,6 @@
 .venv/
 build/
+build-gimbal/
 out/
 outputs/
 *.obj

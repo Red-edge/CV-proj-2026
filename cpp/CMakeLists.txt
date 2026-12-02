@@ -25,7 +25,34 @@ target_include_directories(cvproj_capture
 target_link_libraries(cvproj_capture
     PRIVATE
         ${OpenCV_LIBS}
+        Threads::Threads
 )
+
+# Device-independent two-axis servo and a separately gated motor executable.
+# Building or running its default dry-run mode never opens a CAN device.
+add_library(cvproj_gimbal_core STATIC src/two_axis_gimbal.cpp)
+target_include_directories(cvproj_gimbal_core PUBLIC ${CVPROJ_INCLUDE_DIR})
+add_executable(cvproj_gimbal src/gimbal_main.cpp src/socketcan_gimbal.cpp)
+target_include_directories(cvproj_gimbal PRIVATE ${CVPROJ_INCLUDE_DIR})
+target_link_libraries(cvproj_gimbal PRIVATE cvproj_gimbal_core Threads::Threads)
+
+if(BUILD_TESTING)
+    add_executable(two_axis_gimbal_test tests/two_axis_gimbal_test.cpp)
+    target_link_libraries(two_axis_gimbal_test PRIVATE cvproj_gimbal_core)
+    add_test(NAME two_axis_gimbal_test COMMAND two_axis_gimbal_test)
+    add_executable(socketcan_routing_test tests/socketcan_routing_test.cpp src/socketcan_gimbal.cpp)
+    target_include_directories(socketcan_routing_test PRIVATE ${CVPROJ_INCLUDE_DIR})
+    target_link_libraries(socketcan_routing_test PRIVATE Threads::Threads)
+    add_test(NAME socketcan_routing_test COMMAND socketcan_routing_test)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME face_gimbal_bridge_test
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/test_face_gimbal_bridge.py)
+        add_test(NAME gimbal_cli_test
+            COMMAND ${CMAKE_COMMAND} -E env CVPROJ_GIMBAL_BIN=$<TARGET_FILE:cvproj_gimbal>
+                ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/test_gimbal_cli.py)
+    endif()
+endif()
 
 find_path(RKNN_INCLUDE_DIR
     NAMES rknn_api.h

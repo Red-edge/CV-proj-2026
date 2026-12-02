@@ -15,5 +15,7 @@ endif()
 
 find_package(OpenCV REQUIRED COMPONENTS core dnn imgproc highgui videoio video imgcodecs)
 find_package(PkgConfig REQUIRED)
+find_package(Threads REQUIRED)
+include(CTest)
 
 add_subdirectory(cpp)

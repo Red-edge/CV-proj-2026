@@ -44,6 +44,9 @@ struct YawCommand {
 struct SocketCanYawConfig {
     std::string iface = "can0";
     std::uint32_t can_id = 0x8001;
+    // Unset preserves the motor protocol's source-id routing: node N -> N<<8.
+    // Each axis must accept only its own feedback, never a shared hardcoded id.
+    std::optional<std::uint32_t> feedback_can_id;
     bool extended_id = true;
     bool dry_run = false;
     bool invert = false;
@@ -89,6 +92,9 @@ struct SocketCanYawConfig {
     bool feedback_required = true;
 };
 
+std::uint32_t socketcan_expected_feedback_id(const SocketCanYawConfig& config);
+bool socketcan_feedback_id_matches(const SocketCanYawConfig& config, std::uint32_t frame_id);
+
 class SocketCanYawController {
 public:
     explicit SocketCanYawController(SocketCanYawConfig config);
@@ -111,6 +117,11 @@ public:
                                         double dt_seconds,
                                         std::string* error);
     YawCommand hold(double dt_seconds, std::string* error);
+    // A two-axis visual servo can provide a rate directly without applying the
+    // legacy pixel/angle outer PID a second time. Inner watchdogs still apply.
+    YawCommand update_velocity_axis_deg_s(double velocity_deg_s, bool target_valid,
+                                         std::int64_t target_frame_id, double target_age_ms,
+                                         std::string* error);
     void stop();
     std::string name() const;
     YawCommand snapshot() const;
